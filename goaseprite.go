@@ -483,8 +483,160 @@ func Open(jsonPath string, fs fs.FS) (*File, error) {
 
 }
 
+// frameFromJSON reads a single frame's position on the sprite sheet and its duration from
+// that frame's JSON data. It returns nil if a field required for playback is missing or invalid;
+// such a frame would otherwise produce a file that appears playable but isn't.
+func frameFromJSON(frameData gjson.Result) *Frame {
+
+	frameField := frameData.Get("frame")
+
+	// x, y, w, and h describe the frame's position and size on the sprite sheet.
+	if !frameField.Get("x").Exists() || !frameField.Get("y").Exists() ||
+		!frameField.Get("w").Exists() || !frameField.Get("h").Exists() {
+		return nil
+	}
+
+	// A duration of zero or less can't be advanced past; it would make playback loop forever.
+	duration := frameData.Get("duration")
+	if !duration.Exists() || duration.Num <= 0 {
+		return nil
+	}
+
+	return &Frame{
+		X:        int(frameField.Get("x").Num),
+		Y:        int(frameField.Get("y").Num),
+		Duration: float32(duration.Num) / 1000,
+	}
+
+}
+
+// sourceSizeFromJSON returns the size of the frame's source rectangle, falling back to the
+// frame rectangle itself when sourceSize isn't present.
+func sourceSizeFromJSON(frameData gjson.Result) (int32, int32) {
+
+	if sourceSize := frameData.Get("sourceSize"); sourceSize.IsObject() {
+		return int32(sourceSize.Get("w").Num), int32(sourceSize.Get("h").Num)
+	}
+
+	frameField := frameData.Get("frame")
+	return int32(frameField.Get("w").Num), int32(frameField.Get("h").Num)
+
+}
+
+// readArrayFrames reads frames from the JSON Array frame format, where each frame's position
+// in the array is its position in the animation. No filenames are involved, so there is nothing
+// to sort by.
+func readArrayFrames(frames gjson.Result) ([]*Frame, int32, int32) {
+
+	frameResults := frames.Array()
+	result := make([]*Frame, 0, len(frameResults))
+	var frameWidth, frameHeight int32
+
+	for i, frameData := range frameResults {
+
+		frame := frameFromJSON(frameData)
+		if frame == nil {
+			return nil, 0, 0
+		}
+
+		if i == 0 {
+			frameWidth, frameHeight = sourceSizeFromJSON(frameData)
+		}
+
+		result = append(result, frame)
+
+	}
+
+	return result, frameWidth, frameHeight
+
+}
+
+// frameNameIndex returns the numeric frame index encoded in a hash-format frame filename
+// (for example, "sprite 12.aseprite"). The boolean is false when no such index can be parsed.
+func frameNameIndex(frameName string) (int64, bool) {
+
+	start := strings.LastIndex(frameName, " ") + 1
+	end := strings.LastIndex(frameName, ".")
+
+	if end <= start {
+		return 0, false
+	}
+
+	index, err := strconv.ParseInt(frameName[start:end], 10, 32)
+	if err != nil {
+		return 0, false
+	}
+
+	return index, true
+
+}
+
+// readHashFrames reads frames from the JSON Hash frame format, where frames are keyed by their
+// filenames. Frames are ordered by the numeric index in their filename. Filenames without an
+// index keep the order they appear in the JSON, so a malformed name can't break the loader.
+func readHashFrames(frames gjson.Result) ([]*Frame, int32, int32) {
+
+	frameNames := []string{}
+
+	// ForEach walks the object in source order, unlike Map().
+	frames.ForEach(func(key, _ gjson.Result) bool {
+		frameNames = append(frameNames, key.Str)
+		return true
+	})
+
+	frameIndices := make(map[string]int64, len(frameNames))
+	numbered := true
+
+	for _, frameName := range frameNames {
+		index, ok := frameNameIndex(frameName)
+		if !ok {
+			numbered = false
+			continue
+		}
+		frameIndices[frameName] = index
+	}
+
+	// Only reorder by filename when every frame carries an index; otherwise the source order
+	// of the JSON is the only reliable ordering available.
+	if numbered {
+		sort.SliceStable(frameNames, func(i, j int) bool {
+			return frameIndices[frameNames[i]] < frameIndices[frameNames[j]]
+		})
+	}
+
+	result := make([]*Frame, 0, len(frameNames))
+	var frameWidth, frameHeight int32
+
+	for i, frameName := range frameNames {
+
+		// Dots are escaped so they don't get interpreted as part of the gjson path.
+		frameData := frames.Get(strings.Replace(frameName, ".", `\.`, -1))
+
+		frame := frameFromJSON(frameData)
+		if frame == nil {
+			return nil, 0, 0
+		}
+
+		if i == 0 {
+			frameWidth, frameHeight = sourceSizeFromJSON(frameData)
+		}
+
+		result = append(result, frame)
+
+	}
+
+	return result, frameWidth, frameHeight
+
+}
+
 // Read returns a *goaseprite.File for a given sequence of bytes read from an Aseprite JSON file.
-// This function assumes a properly formed Aseprite JSON file.
+// Both the JSON Hash and the JSON Array frame formats are supported. Frames are loaded in
+// animation order: for the hash format the numeric suffix of the frame filenames is used, while
+// for the array format the position of each frame in the array is used directly.
+//
+// If the file has no frames (for example, an empty array) or a frame is missing a field required
+// for playback (frame.x, frame.y, or a positive duration), Read returns a File with no frames and
+// no tags, so it cannot enter an invalid, playable state.
 func Read(fileData []byte) *File {
 
 	json := string(fileData)
@@ -494,8 +646,6 @@ func Read(fileData []byte) *File {
 		ImagePath: filepath.Clean(gjson.Get(json, "meta.image").String()),
 	}
 
-	frameNames := []string{}
-
 	ase.Width = int32(gjson.Get(json, "meta.size.w").Num)
 	ase.Height = int32(gjson.Get(json, "meta.size.h").Num)
 
@@ -503,68 +653,57 @@ func Read(fileData []byte) *File {
 		ase.Layers = append(ase.Layers, &Layer{Name: key.Get("name").String(), Opacity: uint8(key.Get("opacity").Int()), BlendMode: key.Get("blendMode").String()})
 	}
 
-	for key := range gjson.Get(json, "frames").Map() {
-		frameNames = append(frameNames, key)
+	// Aseprite can export the frames either as an array (in animation order) or as an object
+	// keyed by the frame filenames (the "hash" format). Both contain the same per-frame data.
+	var frames []*Frame
+	var frameWidth, frameHeight int32
+
+	switch frameData := gjson.Get(json, "frames"); {
+	case frameData.IsArray():
+		frames, frameWidth, frameHeight = readArrayFrames(frameData)
+	case frameData.IsObject():
+		frames, frameWidth, frameHeight = readHashFrames(frameData)
 	}
 
-	sort.Slice(frameNames, func(i, j int) bool {
-		x := frameNames[i]
-		y := frameNames[j]
-		xfi := strings.LastIndex(x, " ") + 1
-		xli := strings.LastIndex(x, ".")
-		xv, _ := strconv.ParseInt(x[xfi:xli], 10, 32)
-		yfi := strings.LastIndex(y, " ") + 1
-		yli := strings.LastIndex(y, ".")
-		yv, _ := strconv.ParseInt(y[yfi:yli], 10, 32)
-		return xv < yv
-	})
+	ase.Frames = frames
+	ase.FrameWidth = frameWidth
+	ase.FrameHeight = frameHeight
 
-	for _, key := range frameNames {
+	// Only create the default animation and the tags when the frames themselves are valid;
+	// otherwise tags could reference frames that don't exist.
+	if len(ase.Frames) > 0 {
 
-		frameName := key
-		frameName = strings.Replace(frameName, ".", `\.`, -1)
-		frameData := gjson.Get(json, "frames."+frameName)
-
-		frame := &Frame{}
-		frame.X = int(frameData.Get("frame.x").Num)
-		frame.Y = int(frameData.Get("frame.y").Num)
-		frame.Duration = float32(frameData.Get("duration").Num) / 1000
-
-		ase.Frames = append(ase.Frames, frame)
-
-		// We want to set it only on the first frame loaded
-		if ase.FrameWidth == 0 {
-			ase.FrameWidth = int32(frameData.Get("sourceSize.w").Num)
-			ase.FrameHeight = int32(frameData.Get("sourceSize.h").Num)
-		}
-
-	}
-
-	// Default ("") animation
-	ase.Tags = append(ase.Tags, &Tag{
-		Name:      "",
-		Start:     0,
-		End:       len(ase.Frames) - 1,
-		Direction: PlayForward,
-		File:      ase,
-	})
-
-	for _, anim := range gjson.Get(json, "meta.frameTags").Array() {
-
-		animName := anim.Get("name").Str
+		// Default ("") animation
 		ase.Tags = append(ase.Tags, &Tag{
-			Name:      animName,
-			Start:     int(anim.Get("from").Num),
-			End:       int(anim.Get("to").Num),
-			Direction: anim.Get("direction").Str,
+			Name:      "",
+			Start:     0,
+			End:       len(ase.Frames) - 1,
+			Direction: PlayForward,
 			File:      ase,
 		})
+
+		for _, anim := range gjson.Get(json, "meta.frameTags").Array() {
+
+			animName := anim.Get("name").Str
+			ase.Tags = append(ase.Tags, &Tag{
+				Name:      animName,
+				Start:     int(anim.Get("from").Num),
+				End:       int(anim.Get("to").Num),
+				Direction: anim.Get("direction").Str,
+				File:      ase,
+			})
+
+		}
 
 	}
 
 	for _, sliceData := range gjson.Get(json, "meta.slices").Array() {
 
-		color, _ := strconv.ParseInt("0x"+sliceData.Get("color").Str[1:], 0, 64)
+		sliceColor := sliceData.Get("color").Str
+		var color int64
+		if len(sliceColor) > 1 {
+			color, _ = strconv.ParseInt("0x"+sliceColor[1:], 0, 64)
+		}
 
 		newSlice := &Slice{
 			Name:  sliceData.Get("name").Str,
