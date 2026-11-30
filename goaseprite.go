@@ -149,13 +149,22 @@ func (file *File) CreatePlayer() *Player {
 	}
 }
 
-// Clone clones the Player.
+// Clone clones the Player, carrying over all playback state (frame position,
+// sub-frame timing, play direction, and touched tags) so that both Players
+// resume from the same point and can afterwards advance independently.
 func (player *Player) Clone() *Player {
 	newPlayer := player.File.CreatePlayer()
 	newPlayer.PlaySpeed = player.PlaySpeed
 	newPlayer.CurrentTag = player.CurrentTag
 	newPlayer.FrameIndex = player.FrameIndex
+	newPlayer.PrevFrameIndex = player.PrevFrameIndex
 	newPlayer.frameCounter = player.frameCounter
+	newPlayer.playDirection = player.playDirection
+
+	// Copy the touched-tag slices so later Updates of either Player
+	// don't write into arrays shared with the other.
+	newPlayer.prevTouchingTags = append([]*Tag{}, player.prevTouchingTags...)
+	newPlayer.touchingTags = append([]*Tag{}, player.touchingTags...)
 
 	newPlayer.OnLoop = player.OnLoop
 	newPlayer.OnFrameChange = player.OnFrameChange
@@ -290,15 +299,18 @@ func (player *Player) TouchingTagsHeld() []*Tag {
 // TouchingTagsPressed returns the tags that were just pressed by the Player (tag).
 func (player *Player) TouchingTagsPressed() []*Tag {
 
-	tags := append([]*Tag{}, player.touchingTags...)
+	tags := []*Tag{}
 
-	for i := len(tags) - 1; i >= 0; i-- {
-		t1 := tags[i]
+	for _, t1 := range player.touchingTags {
+		held := false
 		for _, t2 := range player.prevTouchingTags {
 			if t1 == t2 {
-				tags[i] = nil
-				tags = append(tags[i:], tags[i+1:]...)
+				held = true
+				break
 			}
+		}
+		if !held {
+			tags = append(tags, t1)
 		}
 	}
 
@@ -306,18 +318,21 @@ func (player *Player) TouchingTagsPressed() []*Tag {
 
 }
 
-// TouchingTagsReleased returns the tags that were just pressed by the Player (tag).
+// TouchingTagsReleased returns the tags that were just released by the Player (tag).
 func (player *Player) TouchingTagsReleased() []*Tag {
 
-	tags := append([]*Tag{}, player.prevTouchingTags...)
+	tags := []*Tag{}
 
-	for i := len(tags) - 1; i >= 0; i-- {
-		t1 := tags[i]
+	for _, t1 := range player.prevTouchingTags {
+		held := false
 		for _, t2 := range player.touchingTags {
 			if t1 == t2 {
-				tags[i] = nil
-				tags = append(tags[i:], tags[i+1:]...)
+				held = true
+				break
 			}
+		}
+		if !held {
+			tags = append(tags, t1)
 		}
 	}
 
