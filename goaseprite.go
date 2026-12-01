@@ -25,8 +25,52 @@ const (
 
 // Frame contains timing and position information for the frame on the spritesheet.
 type Frame struct {
-	X, Y     int
+	X, Y     int     // Top-left position of the frame's image on the spritesheet.
+	W, H     int     // Size of the frame's image on the spritesheet. When Aseprite trims transparent borders, this is smaller than SourceWidth / SourceHeight.
 	Duration float32 // The duration of the frame in seconds.
+
+	// Trimmed is true when Aseprite removed the transparent borders around the frame. Untrimmed
+	// frames have an OffsetX / OffsetY of 0 and a W / H equal to SourceWidth / SourceHeight.
+	Trimmed bool
+
+	// OffsetX and OffsetY describe where the frame's (possibly trimmed) image belongs inside
+	// its original, untrimmed canvas (spriteSourceSize in the JSON). For untrimmed frames they
+	// are 0.
+	OffsetX, OffsetY int
+
+	// SourceWidth and SourceHeight are the dimensions of the frame's original, untrimmed
+	// canvas (sourceSize in the JSON). This is the logical size the frame is drawn at,
+	// regardless of how much was trimmed away.
+	SourceWidth, SourceHeight int
+}
+
+// SourceRect returns the frame's source rectangle on the spritesheet as (x, y, w, h). This is
+// the texture region to draw for the frame, which for a trimmed frame is smaller than its
+// original size.
+func (frame Frame) SourceRect() (x, y, w, h int) {
+	return frame.X, frame.Y, frame.W, frame.H
+}
+
+// OriginalSize returns the (width, height) of the frame's original, untrimmed canvas. This is
+// the logical size the frame occupies when drawn.
+func (frame Frame) OriginalSize() (w, h int) {
+	if frame.SourceWidth <= 0 || frame.SourceHeight <= 0 {
+		return frame.W, frame.H
+	}
+	return frame.SourceWidth, frame.SourceHeight
+}
+
+// DrawOffset returns the (x, y) position of the frame's image inside its original, untrimmed
+// canvas. Drawing the frame's SourceRect at this offset keeps trimmed frames aligned with
+// untrimmed ones.
+func (frame Frame) DrawOffset() (x, y int) {
+	return frame.OffsetX, frame.OffsetY
+}
+
+// CanvasRect returns the rectangle the frame's image occupies inside its original, untrimmed
+// canvas, as (x, y, x+w, y+h). For an untrimmed frame this is the full original canvas.
+func (frame Frame) CanvasRect() (x1, y1, x2, y2 int) {
+	return frame.OffsetX, frame.OffsetY, frame.OffsetX + frame.W, frame.OffsetY + frame.H
 }
 
 // Slice represents a Slice (rectangle) that was defined in Aseprite and exported in the JSON file.
@@ -119,6 +163,103 @@ func (file *File) TagByName(tagName string) (Tag, bool) {
 func (file *File) HasTag(tagName string) bool {
 	_, exists := file.TagByName(tagName)
 	return exists
+}
+
+// parseFrameGeometry fills in a Frame's spritesheet rectangle, original (untrimmed) size, and
+// trim offset from the frame's JSON data.
+//
+// Aseprite reports, for each frame:
+//
+//	"frame"            - the rectangle the frame occupies on the exported spritesheet.
+//	"sourceSize"       - the size of the frame's original, untrimmed canvas.
+//	"spriteSourceSize" - where the frame's image belongs inside that original canvas.
+//	"trimmed"          - whether transparent borders were removed from the frame.
+//
+// An untrimmed frame's image is its full original canvas, so it has an offset of 0 and keeps
+// exactly the same position and size as before. A trimmed frame's image is smaller than its
+// original canvas and has to be drawn at its offset to stay aligned with the other frames.
+//
+// Missing or out-of-bounds geometry is handled explicitly rather than guessed at:
+//   - A missing or non-positive sourceSize makes the frame's own size the original size.
+//   - A missing or non-positive frame size falls back to the original size; if both are
+//     missing, the frame keeps a size of 0 (there is nothing to draw).
+//   - A missing spriteSourceSize, or one that places the frame partly outside the original
+//     canvas, can't position the frame reliably. In that case the frame is drawn at its own
+//     position and size with an offset of 0, and its own size becomes its original size.
+//     A spriteSourceSize whose size differs from the frame's size is ignored; the frame is
+//     drawn as-is, but its original size is kept, since the file still declares it.
+func parseFrameGeometry(frameData gjson.Result, frame *Frame) {
+
+	frameField := frameData.Get("frame")
+	frame.X = int(frameField.Get("x").Num)
+	frame.Y = int(frameField.Get("y").Num)
+	width := int(frameField.Get("w").Num)
+	height := int(frameField.Get("h").Num)
+
+	// The original canvas size declared by the file, if it is usable.
+	sourceWidth, sourceHeight := 0, 0
+	sourceValid := false
+
+	if sourceSize := frameData.Get("sourceSize"); sourceSize.IsObject() &&
+		sourceSize.Get("w").Num > 0 && sourceSize.Get("h").Num > 0 {
+		sourceWidth = int(sourceSize.Get("w").Num)
+		sourceHeight = int(sourceSize.Get("h").Num)
+		sourceValid = true
+	}
+
+	// A missing or non-positive frame size falls back to the original size, when there is one.
+	if (width <= 0 || height <= 0) && sourceValid {
+		width, height = sourceWidth, sourceHeight
+	}
+
+	// Without a declared original canvas, the exported frame is the original canvas.
+	if !sourceValid {
+		sourceWidth, sourceHeight = width, height
+	}
+
+	frame.W, frame.H = width, height
+	frame.SourceWidth, frame.SourceHeight = sourceWidth, sourceHeight
+	frame.Trimmed = false
+	frame.OffsetX, frame.OffsetY = 0, 0
+
+	spriteSourceSize := frameData.Get("spriteSourceSize")
+	if !sourceValid || !spriteSourceSize.IsObject() {
+		if !sourceValid {
+			frame.SourceWidth, frame.SourceHeight = frame.W, frame.H
+		}
+		return
+	}
+
+	offsetX := int(spriteSourceSize.Get("x").Num)
+	offsetY := int(spriteSourceSize.Get("y").Num)
+	offsetW := int(spriteSourceSize.Get("w").Num)
+	offsetH := int(spriteSourceSize.Get("h").Num)
+
+	// The visible region has to describe the frame that is actually in the spritesheet.
+	if offsetW != frame.W || offsetH != frame.H {
+		return
+	}
+
+	// The visible region also has to fit entirely inside the original canvas.
+	if offsetX < 0 || offsetY < 0 ||
+		offsetX+offsetW > frame.SourceWidth || offsetY+offsetH > frame.SourceHeight {
+		// The frame can't be positioned reliably inside its canvas, so it is drawn as-is at
+		// the origin; its own size becomes the original size.
+		frame.SourceWidth, frame.SourceHeight = frame.W, frame.H
+		return
+	}
+
+	// A frame is trimmed when Aseprite says so or when its geometry actually differs from an
+	// untrimmed frame (the latter covers exports that omit the "trimmed" flag).
+	if !frameData.Get("trimmed").Bool() &&
+		offsetX == 0 && offsetY == 0 &&
+		offsetW == frame.SourceWidth && offsetH == frame.SourceHeight {
+		return
+	}
+
+	frame.Trimmed = true
+	frame.OffsetX, frame.OffsetY = offsetX, offsetY
+
 }
 
 // Player is an animation player for Aseprite files.
@@ -316,24 +457,84 @@ func (player *Player) CurrentFrame() (Frame, bool) {
 	return Frame{}, false
 }
 
-// CurrentFrameCoords returns the four corners of the current frame, of format (x1, y1, x2, y2). If File.CurrentFrame() is nil, it will instead
-// return all -1's.
+// CurrentFrameCoords returns the four corners of the current frame on the spritesheet, of
+// format (x1, y1, x2, y2). For a trimmed frame this is the trimmed image's rectangle, which is
+// smaller than the frame's original size; use Frame.SourceRect and Frame.DrawOffset to draw it
+// at the right place. If File.CurrentFrame() is nil, it will instead return all -1's.
 func (player *Player) CurrentFrameCoords() (int, int, int, int) {
 
 	if frame, ok := player.CurrentFrame(); ok {
-		return frame.X, frame.Y, frame.X + int(player.File.FrameWidth), frame.Y + int(player.File.FrameHeight)
+		return frame.X, frame.Y, frame.X + frame.W, frame.Y + frame.H
 	}
 
 	return -1, -1, -1, -1
 
 }
 
-// CurrentUVCoords returns the top-left corner of the current frame, of format (x, y). If File.CurrentFrame() is nil, it will instead
-// return (-1, -1).
+// CurrentUVCoords returns the top-left corner of the current frame's image on the spritesheet,
+// of format (x, y). For a trimmed frame this is the trimmed image's corner. If
+// File.CurrentFrame() is nil, it will instead return (-1, -1).
 func (player *Player) CurrentUVCoords() (float64, float64) {
 
 	if frame, ok := player.CurrentFrame(); ok {
 		return float64(frame.X) / float64(player.File.Width), float64(frame.Y) / float64(player.File.Height)
+	}
+
+	return -1, -1
+
+}
+
+// CurrentUVCoordsFull returns the full UV rectangle covered by the current frame's image, of
+// format (u1, v1, u2, v2). For a trimmed frame this is the trimmed texture's range, while the
+// frame's original size is reported by CurrentFrameOriginalSize. If File.CurrentFrame() is nil,
+// it will instead return all -1's.
+func (player *Player) CurrentUVCoordsFull() (float64, float64, float64, float64) {
+
+	if frame, ok := player.CurrentFrame(); ok {
+		return float64(frame.X) / float64(player.File.Width),
+			float64(frame.Y) / float64(player.File.Height),
+			float64(frame.X+frame.W) / float64(player.File.Width),
+			float64(frame.Y+frame.H) / float64(player.File.Height)
+	}
+
+	return -1, -1, -1, -1
+
+}
+
+// CurrentUVCoordsDelta returns the size of the current frame's texture region in UV coordinates,
+// of format (width, height). This is how much the UV coordinates span for the frame; trimmed
+// frames therefore report their own, smaller texture size. If File.CurrentFrame() is nil, it will
+// instead return (-1, -1).
+func (player *Player) CurrentUVCoordsDelta() (float64, float64) {
+
+	if frame, ok := player.CurrentFrame(); ok {
+		return float64(frame.W) / float64(player.File.Width), float64(frame.H) / float64(player.File.Height)
+	}
+
+	return -1, -1
+
+}
+
+// CurrentFrameOriginalSize returns the (width, height) of the current frame's original, untrimmed
+// canvas. This is the logical size at which the frame is drawn even if it was trimmed.
+// If File.CurrentFrame() is nil, it will instead return (-1, -1).
+func (player *Player) CurrentFrameOriginalSize() (int, int) {
+
+	if frame, ok := player.CurrentFrame(); ok {
+		return frame.OriginalSize()
+	}
+
+	return -1, -1
+
+}
+
+// CurrentFrameDrawOffset returns the (x, y) offset at which the current frame's image should be
+// drawn inside its original, untrimmed canvas. It is 0, 0 for untrimmed frames.
+// If File.CurrentFrame() is nil, it will instead return (-1, -1).
+func (player *Player) CurrentFrameDrawOffset() (int, int) {
+
+	if frame, ok := player.CurrentFrame(); ok {
+		return frame.DrawOffset()
 	}
 
 	return -1, -1
@@ -434,16 +635,18 @@ func Read(fileData []byte) *File {
 		frameData := gjson.Get(json, "frames."+frameName)
 
 		frame := Frame{}
-		frame.X = int(frameData.Get("frame.x").Num)
-		frame.Y = int(frameData.Get("frame.y").Num)
+		parseFrameGeometry(frameData, &frame)
 		frame.Duration = float32(frameData.Get("duration").Num) / 1000
 
 		ase.Frames = append(ase.Frames, frame)
 
-		// We want to set it only on the first frame loaded
-		if ase.FrameWidth == 0 {
-			ase.FrameWidth = int32(frameData.Get("sourceSize.w").Num)
-			ase.FrameHeight = int32(frameData.Get("sourceSize.h").Num)
+		// The File's frame size is the logical size of the frames: their original, untrimmed
+		// size. It comes from the first frame that reports a usable sourceSize rather than
+		// blindly from the first frame, so a frame with missing geometry can't leave it blank.
+		// Per-frame trim geometry is stored on each Frame instead.
+		if ase.FrameWidth == 0 && frame.SourceWidth > 0 && frame.SourceHeight > 0 {
+			ase.FrameWidth = int32(frame.SourceWidth)
+			ase.FrameHeight = int32(frame.SourceHeight)
 		}
 
 	}

@@ -95,11 +95,20 @@ func (game *Game) Update() error {
 
 func (game *Game) Draw(screen *ebiten.Image) {
 
-	opts := &ebiten.DrawImageOptions{}
+	if frame, ok := game.AsePlayer.CurrentFrame(); ok {
 
-	sub := game.Img.SubImage(image.Rect(game.AsePlayer.CurrentFrameCoords()))
+		opts := &ebiten.DrawImageOptions{}
 
-	screen.DrawImage(sub.(*ebiten.Image), opts)
+		// Trimmed frames are smaller than the original canvas and have to be drawn at their
+		// offset so they stay aligned with the other frames in the animation.
+		opts.GeoM.Translate(float64(frame.OffsetX), float64(frame.OffsetY))
+
+		x, y, w, h := frame.SourceRect()
+		sub := game.Img.SubImage(image.Rect(x, y, x+w, y+h))
+
+		screen.DrawImage(sub.(*ebiten.Image), opts)
+
+	}
 
 }
 
@@ -116,6 +125,19 @@ func main() {
 ```
 
 You also have the ability to use `File.OnLoop`, `File.OnFrameChange`, `File.OnTagEnter`, and `File.OnTagExit` callbacks to trigger events when an animation's state changes, for example. That's roughly it!
+
+## Trimmed Frames
+
+When Aseprite exports a sprite sheet with trimming enabled, it crops each frame's transparent borders. Each frame can then have a different size in the sheet, and the frame has to be drawn at an offset inside its original canvas to stay aligned with the other frames. `goaseprite` reads that geometry per frame:
+
+- `Frame.SourceRect()` returns `(x, y, w, h)`: the frame's rectangle on the sprite sheet.
+- `Frame.OriginalSize()` returns the frame's original, untrimmed `(width, height)`; this is the logical size it is drawn at.
+- `Frame.DrawOffset()` returns the `(x, y)` offset at which the frame's rectangle belongs inside its original canvas.
+- `Frame.Trimmed` reports whether the frame was trimmed.
+
+For untrimmed frames these are unchanged from previous versions: the offset is `0, 0` and the original size is the frame's size. If a frame's geometry fields are missing or out of bounds, the frame is loaded as untrimmed rather than being drawn at an arbitrary position.
+
+`Player.CurrentFrameCoords()` and `Player.CurrentUVCoords()` describe the current frame's actual (possibly trimmed) rectangle in the sheet, so they move and resize with each frame. Use `Player.CurrentFrameOriginalSize()`, `Player.CurrentFrameDrawOffset()` and `Player.CurrentUVCoordsFull()` when the logical size or full UV range matters. Reverse and ping-pong playback use the same per-frame geometry.
 
 ## Additional Notes
 

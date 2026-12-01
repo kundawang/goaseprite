@@ -78,11 +78,20 @@ func (game *Game) Update() error {
 
 func (game *Game) Draw(screen *ebiten.Image) {
 
-	opts := &ebiten.DrawImageOptions{}
+	if frame, ok := game.AsePlayer.CurrentFrame(); ok {
 
-	sub := game.Img.SubImage(image.Rect(game.AsePlayer.CurrentFrameCoords()))
+		opts := &ebiten.DrawImageOptions{}
 
-	screen.DrawImage(sub.(*ebiten.Image), opts)
+		// Trimmed frames are smaller than the original canvas and have to be drawn at their
+		// offset so they stay aligned with the other frames in the animation.
+		opts.GeoM.Translate(float64(frame.OffsetX), float64(frame.OffsetY))
+
+		x, y, w, h := frame.SourceRect()
+		sub := game.Img.SubImage(image.Rect(x, y, x+w, y+h))
+
+		screen.DrawImage(sub.(*ebiten.Image), opts)
+
+	}
 
 }
 
